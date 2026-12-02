@@ -16,7 +16,6 @@ import { DownloadDetails } from '../types/DownloadDetails';
 import { DownloadClient } from '../types/enums/DownloadClient';
 import { IplayarrParameter } from '../types/IplayarrParameters';
 import { LogLine, LogLineLevel } from '../types/LogLine';
-import { QueueEntry } from '../types/QueueEntry';
 import { convertToMB, copyWithFallbackAsync, getETA } from '../utils/Utils';
 
 const GEOLOCATION_HINT =
@@ -38,20 +37,30 @@ export const knownProblemHint = (text: string): string | undefined => {
     return undefined;
 };
 
+async function statIfPresent(file: string) {
+    try {
+        return await fs.stat(file);
+    } catch (err: any) {
+        if (err.code !== 'ENOENT') throw err;
+        return undefined;
+    }
+}
+
 class DownloadFacade {
     async download(pid: string): Promise<ChildProcess> {
         const pidDir: string = await this.#createPidDirectory(pid);
         const service: AbstractDownloadService = await this.#getService();
         const process: ChildProcess = await service.download(pid, pidDir);
 
+        let processError: Error | undefined;
         process.on('error', (err) => {
+            processError = err;
             loggingService.error(pid, `Download process error: ${err.message}`);
-            metricsService.recordDownload('failed', err.message);
-            queueService.removeFromQueue(pid);
         });
         process.stderr?.on('data', (data) => this.#processError(pid, data));
         process.stdout?.on('data', (data) => this.#processOutput(pid, data));
-        process.on('close', (code) => this.#processComplete(pid, pidDir, code, service));
+        process.on('close', (code) => this.#processComplete(pid, pidDir, code, service, processError)
+            .catch((err) => loggingService.error(pid, `Could not finalize download: ${err}`)));
 
         return process;
     }
@@ -90,105 +99,104 @@ class DownloadFacade {
         }
     }
 
-    async #processComplete(pid: string, directory: string, code: any, service : AbstractDownloadService): Promise<void> {
+    async #processComplete(
+        pid: string,
+        directory: string,
+        code: number | null,
+        service: AbstractDownloadService,
+        processError?: Error
+    ): Promise<void> {
         this.#hinted.delete(pid);
-        const completeDir = (await configService.getParameter(IplayarrParameter.COMPLETE_DIR)) as string;
+        const queueItem = queueService.getFromQueue(pid);
+        try {
+            if (processError) throw processError;
+            if (code === null) {
+                metricsService.recordDownload('cancelled');
+                return;
+            }
+            if (code !== 0) throw new Error(`Exited with code ${code}`);
+            if (!queueItem) return;
 
-        const outputFormat = await configService.getParameter(IplayarrParameter.OUTPUT_FORMAT);
+            const completeDir = await configService.getParameter(IplayarrParameter.COMPLETE_DIR);
+            if (!completeDir) throw new Error('COMPLETE_DIR is not configured');
+            const outputFormat = await configService.getParameter(IplayarrParameter.OUTPUT_FORMAT);
+            const destination = path.join(completeDir, `${queueItem.nzbName}.${outputFormat}`);
+            await service.postProcess(pid, directory, code);
+            await this.#copyVideo(pid, directory, destination);
+            await historyService.addHistory(queueItem);
+            metricsService.recordDownload('completed');
 
-        if (code === 0) {
-            const queueItem: QueueEntry | undefined = queueService.getFromQueue(pid);
-            if (queueItem) {
+            try {
+                await fs.rm(directory, { recursive: true, force: true });
+            } catch (err) {
+                loggingService.error(pid, `Could not clean up ${directory}: ${err}`);
+            }
+        } catch (err: any) {
+            const message = err?.message ?? String(err);
+            metricsService.recordDownload('failed', message);
+            loggingService.error(pid, message);
+            if (queueItem) await historyService.addFailure(queueItem, message);
+        } finally {
+            queueService.removeFromQueue(pid);
+        }
+    }
+
+    async #copyVideo(pid: string, directory: string, destination: string): Promise<void> {
+        const isVideo = (file: string) => file.endsWith('.mp4') || file.endsWith('.mkv');
+        const isOriginal = (file: string) => file.endsWith('_original.mp4') || file.endsWith('_original.mkv');
+        // get-iplayer's own post-processing (converting to MPEG-TS/MP4, tagging)
+        // keeps running for real wall-clock time - tens of seconds for a large
+        // file - after this process's 'close' event fires. Poll instead of
+        // scanning once, and only accept the _original file once its size has
+        // been stable for a full interval (some downloads never produce a second,
+        // non-_original file at all).
+        let lastOriginalSize = -1;
+        const maxAttempts = 100; // ~5 minutes at 3s apart
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+            const files = await fs.readdir(directory);
+            const processedFile = files.find((file) => isVideo(file) && !isOriginal(file));
+            const originalFile = files.find((file) => isVideo(file) && isOriginal(file));
+
+            let candidate: string | undefined;
+            if (processedFile) {
+                candidate = processedFile;
+            } else if (originalFile) {
+                const size = (await statIfPresent(path.join(directory, originalFile)))?.size;
+                if (size === lastOriginalSize) {
+                    candidate = originalFile;
+                }
+                lastOriginalSize = size ?? -1;
+            } else {
+                lastOriginalSize = -1;
+            }
+
+            if (candidate) {
+                const oldPath = path.join(directory, candidate);
+                loggingService.debug(pid, `Found video file ${oldPath}, moving to ${destination}`);
+
                 try {
-                    // Run the download method postProcess
-                    await service.postProcess(pid, directory, code);
-
-                    //Move the resultant file
-                    const isVideo = (file: string) => file.endsWith('.mp4') || file.endsWith('.mkv');
-                    const isOriginal = (file: string) => file.endsWith('_original.mp4') || file.endsWith('_original.mkv');
-                    // get-iplayer's own post-processing (converting to MPEG-TS/MP4, tagging)
-                    // keeps running for real wall-clock time - tens of seconds for a large
-                    // file - after this process's 'close' event fires. Poll instead of
-                    // scanning once, and only accept the _original file once its size has
-                    // been stable for a full interval (some downloads never produce a second,
-                    // non-_original file at all).
-                    let videoFile: string | undefined;
-                    let lastOriginalSize = -1;
-                    const maxAttempts = 100; // ~5 minutes at 3s apart
-                    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-                        const files = await fs.readdir(directory);
-                        const processedFile = files.find((file) => isVideo(file) && !isOriginal(file));
-                        const originalFile = files.find((file) => isVideo(file) && isOriginal(file));
-
-                        let candidate: string | undefined;
-                        if (processedFile) {
-                            candidate = processedFile;
-                        } else if (originalFile) {
-                            const size = (await fs.stat(path.join(directory, originalFile))).size;
-                            if (size === lastOriginalSize) {
-                                candidate = originalFile;
-                            }
-                            lastOriginalSize = size;
-                        } else {
-                            lastOriginalSize = -1;
-                        }
-
-                        if (candidate) {
-                            const oldPath = path.join(directory, candidate);
-                            const newPath = path.join(completeDir, `${queueItem?.nzbName}.${outputFormat}`);
-                            loggingService.debug(pid, `Found video file ${oldPath}, moving to ${newPath}`);
-
-                            try {
-                                await copyWithFallbackAsync(oldPath, newPath);
-                                videoFile = candidate;
-                                break;
-                            } catch (copyErr: any) {
-                                if (copyErr.code !== 'ENOENT') {
-                                    throw copyErr;
-                                }
-                                // The file we picked disappeared. That means get-iplayer's post-processing
-                                // (e.g. tagging) just finished and replaced it, so go back to polling and
-                                // pick up the processed file rather than abandoning the download.
-                                loggingService.debug(
-                                    pid,
-                                    `${oldPath} vanished before copy for '${queueItem.nzbName}', rescanning for the processed file`
-                                );
-                                lastOriginalSize = -1;
-                            }
-                        }
-
-                        if (attempt < maxAttempts) {
-                            await new Promise((resolve) => setTimeout(resolve, 3000));
-                        }
+                    await copyWithFallbackAsync(oldPath, destination);
+                    return;
+                } catch (copyErr: any) {
+                    if (copyErr.code !== 'ENOENT' || await statIfPresent(oldPath)) {
+                        throw copyErr;
                     }
-
-                    // Delete the uuid directory and file after moving it
-                    loggingService.debug(pid, `Deleting old directory ${directory}`);
-                    await fs.rm(directory, { recursive: true, force: true });
-
-                    if (videoFile) {
-                        await historyService.addHistory(queueItem);
-                        metricsService.recordDownload('completed');
-                    } else {
-                        // get-iplayer can exit 0 without producing a file. Report it as failed so Sonarr/Radarr
-                        // don't try to import a file that doesn't exist.
-                        const message = `get_iplayer exited successfully but no video file was produced for '${queueItem.nzbName}'`;
-                        loggingService.error(pid, message);
-                        await historyService.addFailure(queueItem, message);
-                        metricsService.recordDownload('failed', message);
-                    }
-                } catch (err: any) {
-                    loggingService.error(err);
-                    metricsService.recordDownload('failed', err?.message ?? String(err));
+                    // The file we picked disappeared. That means get-iplayer's post-processing
+                    // (e.g. tagging) just finished and replaced it, so go back to polling and
+                    // pick up the processed file rather than abandoning the download.
+                    loggingService.debug(
+                        pid,
+                        `${oldPath} vanished before copy for '${pid}', rescanning for the processed file`
+                    );
+                    lastOriginalSize = -1;
                 }
             }
-        } else if (code === null) {
-            // Killed by a signal, which is how a cancelled download ends
-            metricsService.recordDownload('cancelled');
-        } else {
-            metricsService.recordDownload('failed', `Exited with code ${code}`);
+
+            if (attempt < maxAttempts) {
+                await new Promise((resolve) => setTimeout(resolve, 3000));
+            }
         }
-        queueService.removeFromQueue(pid);
+        throw new Error(`Download exited successfully but no video file was produced in ${directory}`);
     }
 
     async #getService(): Promise<AbstractDownloadService> {

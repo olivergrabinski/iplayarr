@@ -218,9 +218,9 @@ describe('DownloadFacade', () => {
             const closeHandler = mockChildProcess.on.mock.calls.find(([event]) => event === 'close')?.[1];
 
             (queueService.getFromQueue as jest.Mock).mockReturnValueOnce(queueItem);
-            (configService.getParameter as jest.Mock)
-                .mockResolvedValueOnce('/complete') // COMPLETE_DIR
-                .mockResolvedValueOnce('mp4'); // OUTPUT_FORMAT
+            if (code === 0) {
+                (configService.getParameter as jest.Mock).mockResolvedValueOnce('/complete').mockResolvedValueOnce('mp4');
+            }
 
             const closePromise = closeHandler(code);
             await jest.advanceTimersByTimeAsync(advanceMs);
@@ -258,7 +258,10 @@ describe('DownloadFacade', () => {
                 .mockResolvedValueOnce(['episode_original.mp4'])
                 .mockResolvedValueOnce(['episode_original.mp4'])
                 .mockResolvedValue(['episode.mp4']);
-            (fs.stat as unknown as jest.Mock).mockResolvedValue({ size: 12345 });
+            (fs.stat as unknown as jest.Mock)
+                .mockResolvedValueOnce({ size: 12345 })
+                .mockResolvedValueOnce({ size: 12345 })
+                .mockRejectedValueOnce(Object.assign(new Error('source vanished'), { code: 'ENOENT' }));
             (fs.copyFile as jest.Mock).mockRejectedValueOnce(
                 Object.assign(new Error('ENOENT: no such file or directory'), { code: 'ENOENT' })
             );
@@ -272,6 +275,20 @@ describe('DownloadFacade', () => {
             );
             expect(historyService.addHistory).toHaveBeenCalledWith(queueItem);
             expect(loggingService.error).not.toHaveBeenCalled();
+        });
+
+        it('preserves the staged episode and reports the copy error when the destination is missing', async () => {
+            (fs.readdir as unknown as jest.Mock).mockResolvedValue(['episode.mp4']);
+            (fs.stat as unknown as jest.Mock).mockResolvedValue({ size: 12345 });
+            const message = 'ENOENT: copyfile /downloads/test-pid/episode.mp4 -> /complete/Test.Episode.mp4';
+            (fs.copyFile as jest.Mock).mockRejectedValueOnce(Object.assign(new Error(message), { code: 'ENOENT' }));
+
+            await triggerClose(0);
+
+            expect(fs.copyFile).toHaveBeenCalledTimes(1);
+            expect(fs.rm).not.toHaveBeenCalled();
+            expect(historyService.addFailure).toHaveBeenCalledWith(queueItem, message);
+            expect(historyService.addHistory).not.toHaveBeenCalled();
         });
 
         it('records a failure, not a completion, when get_iplayer exits 0 without producing a video file', async () => {
@@ -315,6 +332,7 @@ describe('DownloadFacade', () => {
 
                 expect(downloads()).toEqual([{ labels: { outcome: 'failed' }, value: 1 }]);
                 expect(metricsService.getLastEvents().download?.error).toBe('Exited with code 1');
+                expect(historyService.addFailure).toHaveBeenCalledWith(queueItem, 'Exited with code 1');
             });
 
             it('records a signal exit as cancelled without marking downloads unhealthy', async () => {
